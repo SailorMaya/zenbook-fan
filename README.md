@@ -2,7 +2,7 @@
 
 <img src="assets/banner.png" alt="zenbook-fan">
 
-A working fan curve for the **ASUS ZenBook UX533FN** (i5-8265U, MX150) on Linux. Install it with one command. All it needs is Python, which the installer gets from your distro if it's missing.
+A working fan curve for the **ASUS ZenBook UX533FN** (i5-8265U, MX150) on Linux. Install it with one command. All it needs is Python 3.8 or newer, which the installer gets from your distro if it's missing.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install.sh | sudo sh
@@ -21,7 +21,7 @@ The ASUS embedded controller (EC) has a private fan-control channel on I/O ports
 `zenbook-fan` is a single Python script that talks to that channel through `/dev/port`:
 
 ```
-CPU package temperature (coretemp)
+CPU package temperature (coretemp, or k10temp on AMD)
         │
         ▼
 zenbook-fan run   ── your curve, plus hysteresis so the fan doesn't hunt
@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install
 The installer:
 
 1. checks that this is an ASUS laptop on the tested list, and that the kernel isn't locked down (Secure Boot blocks direct port access)
-2. installs `python3` from your distro if it's missing (pacman, apt, dnf or zypper)
+2. installs `python3` from your distro if it's missing (pacman, apt, dnf or zypper), and needs 3.8 or newer
 3. runs `zenbook-fan check`. That one checks that the EC answers the fan protocol the way it should, and that no other program is already controlling the fan. Then it spins the fan to 60 % for a few seconds and reads the tachometer back. If anything is off, it stops before installing anything, and the EC keeps the fan.
 4. installs `/usr/local/bin/zenbook-fan`, `/etc/zenbook-fan.conf` (it keeps yours on a reinstall) and `zenbook-fan.service`, and starts the service, also at every boot
 
@@ -145,7 +145,7 @@ down_temp_drop = 6    # °C the CPU must cool before the fan slows down ...
 down_delay = 30       # ... and for how many seconds
 panic_temp = 95       # °C, full speed at or above this, whatever the curve says
 interval = 1          # seconds between checks
-sensor = auto         # coretemp package temperature, or a path to a *_input file
+sensor = auto         # the CPU package temperature (Intel or AMD), or a path to a *_input file
 ```
 
 If you edit the file some other way, apply it with `sudo systemctl reload zenbook-fan`.
@@ -166,7 +166,16 @@ curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install
 
 - The EC reports two fans. On the UX533FN only `fan1` has a tachometer. zenbook-fan sets both, like the EC does.
 - It's only x86_64 and only systemd.
+- If the service can't start (a broken config, or no temperature sensor yet), the EC keeps the fan. The service tries again every 5 s, and `journalctl -u zenbook-fan` says why.
 - Using a GPU-heavy load? The curve follows the CPU temperature. On the UX533FN the CPU and the MX150 share the heatsink, so that's usually enough.
+
+## Tests
+
+The fan-speed logic, the config handling and the EC protocol (against a simulated EC) have tests that need no hardware:
+
+```sh
+python3 -m unittest discover tests
+```
 
 ## Credits
 

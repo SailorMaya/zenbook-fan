@@ -39,7 +39,7 @@ command -v systemctl >/dev/null || fail "this installer needs systemd."
 if [ "$UNINSTALL" -eq 1 ]; then
     systemctl disable --now zenbook-fan.service 2>/dev/null || true
     [ -x "$BIN" ] && "$BIN" auto >/dev/null 2>&1 || true
-    rm -f "$UNIT" "$BIN" /run/zenbook-fan.state /run/zenbook-fan.lock
+    rm -f "$UNIT" "$BIN" /run/zenbook-fan.state /run/zenbook-fan.lock /run/zenbook-fan-config.lock
     systemctl daemon-reload
     if [ "$PURGE" -eq 1 ]; then rm -f "$CONF"; else [ -f "$CONF" ] && say "kept $CONF (use --purge to remove it)"; fi
     say "zenbook-fan removed, the EC controls the fan again."
@@ -70,27 +70,33 @@ fi
 # ------------------------------------------------------------ python3, from the distro
 if ! command -v python3 >/dev/null; then
     say "installing python3"
-    if   command -v pacman  >/dev/null; then pacman -S --needed --noconfirm python
-    elif command -v apt-get >/dev/null; then apt-get install -y python3
-    elif command -v dnf     >/dev/null; then dnf install -y python3
-    elif command -v zypper  >/dev/null; then zypper --non-interactive install python3
+    # </dev/null: with "curl | sh" the script itself is stdin, don't let anything eat it
+    if   command -v pacman  >/dev/null; then pacman -S --needed --noconfirm python </dev/null
+    elif command -v apt-get >/dev/null; then apt-get install -y python3 </dev/null
+    elif command -v dnf     >/dev/null; then dnf install -y python3 </dev/null
+    elif command -v zypper  >/dev/null; then zypper --non-interactive install python3 </dev/null
     else fail "install python3 with your package manager, then run this again."
     fi
 fi
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' </dev/null ||
+    fail "needs Python 3.8 or newer (found $(python3 --version 2>&1))."
 
 # ------------------------------------------------------------ other fan daemons would fight over the fan
 # (zenbook-fan check below also refuses if anything else has the fan in manual mode)
-for svc in asus-fan-control-ec.service; do
-    if systemctl is-enabled --quiet "$svc" 2>/dev/null || systemctl is-active --quiet "$svc" 2>/dev/null; then
-        say "disabling $svc (it controls the same fan)"
-        systemctl disable --now "$svc" || true
-    fi
-done
+svc=asus-fan-control-ec.service
+if systemctl is-enabled --quiet "$svc" 2>/dev/null || systemctl is-active --quiet "$svc" 2>/dev/null; then
+    say "disabling $svc (it controls the same fan)"
+    systemctl disable --now "$svc" </dev/null || true
+fi
 
 # ------------------------------------------------------------ fetch
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo /nonexistent)
+# run from a clone (sh path/to/install.sh): use its files; piped from curl: download
+case "$0" in
+    *install.sh) HERE=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo /nonexistent) ;;
+    *) HERE=/nonexistent ;;
+esac
 for f in zenbook-fan zenbook-fan.service zenbook-fan.conf; do
     if [ -f "$HERE/$f" ] && [ -f "$HERE/install.sh" ]; then
         cp "$HERE/$f" "$TMP/$f"
@@ -102,12 +108,20 @@ for f in zenbook-fan zenbook-fan.service zenbook-fan.conf; do
         fail "needs curl or wget."
     fi
 done
-python3 "$TMP/zenbook-fan" version >/dev/null || fail "the downloaded zenbook-fan doesn't run."
+python3 "$TMP/zenbook-fan" version </dev/null >/dev/null || fail "the downloaded zenbook-fan doesn't run."
 
 # ------------------------------------------------------------ check before enabling anything
+WAS_RUNNING=0
+systemctl is-active --quiet zenbook-fan.service 2>/dev/null && WAS_RUNNING=1
 systemctl stop zenbook-fan.service 2>/dev/null || true
 say "checking the EC (the fan spins up for a few seconds)"
-python3 "$TMP/zenbook-fan" check || fail "check failed, so nothing was installed."
+if ! python3 "$TMP/zenbook-fan" check </dev/null; then
+    if [ "$WAS_RUNNING" -eq 1 ]; then
+        systemctl start zenbook-fan.service || true
+        fail "check failed, so nothing was changed. The zenbook-fan you already had is running again."
+    fi
+    fail "check failed, so nothing was installed."
+fi
 
 # ------------------------------------------------------------ install
 install -Dm755 "$TMP/zenbook-fan" "$BIN"
@@ -123,7 +137,7 @@ sleep 2
 systemctl is-active --quiet zenbook-fan.service || fail "the service didn't start: journalctl -u zenbook-fan"
 
 say "done. zenbook-fan runs now and at every boot."
-"$BIN" status | sed 's/^/   /'
+"$BIN" status </dev/null | sed 's/^/   /'
 cat <<EOF
 
    status:     zenbook-fan status

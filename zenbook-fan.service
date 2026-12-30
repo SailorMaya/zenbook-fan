@@ -1,6 +1,9 @@
 [Unit]
 Description=zenbook-fan: fan curve through the ASUS embedded controller
 Documentation=https://github.com/SailorMaya/zenbook-fan
+# keep retrying (every 5 s) instead of giving up, e.g. if the sensor driver loads late
+StartLimitIntervalSec=60
+StartLimitBurst=20
 
 [Service]
 Type=simple

@@ -44,7 +44,7 @@ DEFAULTS = {
     "down_delay": "30",        # ... and stayed down this long (s)
     "panic_temp": "95",        # at or above this, 100 % right away
     "interval": "1",           # seconds between checks
-    "sensor": "auto",          # auto = coretemp "Package id 0", or a path to a *_input file
+    "sensor": "auto",          # auto = the CPU package temperature, or a path to a *_input file
 }
 
 
@@ -61,6 +61,11 @@ PRESETS = {
     "quiet": "55:0 62:15 70:35 78:55 85:75 92:100",
     "cool": "40:0 45:20 55:40 65:60 75:85 85:100",
 }
+
+
+def readfile(path):
+    with open(path) as f:
+        return f.read()
 
 
 def die(msg, code=1):
@@ -199,7 +204,7 @@ def duty_to_pct(d):
 def hwmon(name):
     for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         try:
-            if open(f"{d}/name").read().strip() == name:
+            if readfile(f"{d}/name").strip() == name:
                 return d
         except OSError:
             pass
@@ -212,11 +217,16 @@ def find_temp_sensor(setting):
     d = hwmon("coretemp")
     if d:
         for lbl in sorted(glob.glob(f"{d}/temp*_label")):
-            if open(lbl).read().strip().startswith("Package id"):
+            if readfile(lbl).strip().startswith("Package id"):
+                return lbl.replace("_label", "_input")
+    d = hwmon("k10temp")  # AMD
+    if d:
+        for lbl in sorted(glob.glob(f"{d}/temp*_label")):
+            if readfile(lbl).strip() == "Tctl":
                 return lbl.replace("_label", "_input")
     for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
         try:
-            if open(f"{z}/type").read().strip() == "x86_pkg_temp":
+            if readfile(f"{z}/type").strip() == "x86_pkg_temp":
                 return f"{z}/temp"
         except OSError:
             pass
@@ -224,7 +234,7 @@ def find_temp_sensor(setting):
 
 
 def read_temp(path):
-    return int(open(path).read()) / 1000
+    return int(readfile(path)) / 1000
 
 
 def kernel_rpm():
@@ -232,7 +242,7 @@ def kernel_rpm():
     d = hwmon("asus")
     if d and os.path.exists(f"{d}/fan1_input"):
         try:
-            return int(open(f"{d}/fan1_input").read())
+            return int(readfile(f"{d}/fan1_input"))
         except (OSError, ValueError):
             pass
     return None
@@ -269,7 +279,7 @@ def format_curve(pts):
 def load_config(path=CONFIG):
     cfg = dict(DEFAULTS)
     if os.path.exists(path):
-        for n, line in enumerate(open(path), 1):
+        for n, line in enumerate(readfile(path).splitlines(), 1):
             line = line.split("#", 1)[0].strip()
             if not line:
                 continue
@@ -303,11 +313,62 @@ def curve_at(pts, t):
 
 # ---------------------------------------------------------------- daemon
 
+class Controller:
+    """Decides the fan speed from the temperature: the curve plus hysteresis.
+    No hardware in here, so it can be tested on its own."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.applied = None       # % last written
+        self.applied_temp = None  # temperature when it was written
+        self.low_since = None     # when the temperature first fell far enough to slow down
+        self.target = None
+
+    def reset(self, cfg=None):
+        """Forget the current speed, so the next step applies the curve right away."""
+        if cfg is not None:
+            self.cfg = cfg
+        self.applied = None
+        self.low_since = None
+
+    def step(self, t, now):
+        """The % to write now, or None to keep the current speed."""
+        cfg = self.cfg
+        panic = t >= cfg["panic_temp"]
+        target = 100 if panic else round(curve_at(cfg["curve"], t))
+        self.target = target
+        applied = self.applied
+        if applied is None:
+            self.low_since = None
+            return target
+        if target == applied:
+            self.low_since = None
+            return None
+        if target > applied:
+            self.low_since = None
+            if target - applied >= cfg["min_change"] or target == 100:
+                return target
+            return None
+        # slowing down: only after a real, lasting drop
+        if t <= self.applied_temp - cfg["down_temp_drop"]:
+            if self.low_since is None:
+                self.low_since = now
+            if now - self.low_since >= cfg["down_delay"] and (
+                    applied - target >= cfg["min_change"] or target == 0):
+                return target
+        else:
+            self.low_since = None
+        return None
+
+    def applied_ok(self, pct, t):
+        self.applied, self.applied_temp, self.low_since = pct, t, None
+
+
 def run():
     cfg = load_config()
     sensor = find_temp_sensor(cfg["sensor"])
     if not sensor:
-        die("no CPU temperature sensor found (coretemp). Set 'sensor =' in " + CONFIG)
+        die("no CPU temperature sensor found (coretemp or k10temp). Set 'sensor =' in " + CONFIG)
     held = lock()
     if not held:
         die("another zenbook-fan is already controlling the fan.")
@@ -329,9 +390,8 @@ def run():
     signal.signal(signal.SIGHUP, hup)
 
     print(f"zenbook-fan {VERSION}: {ec.fan_count()} fan(s), sensor {sensor}", flush=True)
-    applied = None          # % last written
-    applied_temp = None     # temperature when it was written
-    low_since = None        # when the temperature first fell far enough to slow down
+    ctl = Controller(cfg)
+    rpm = None
     temp_fails = 0
     tick = 0
     try:
@@ -341,7 +401,7 @@ def run():
                 try:
                     cfg = load_config()
                     sensor = find_temp_sensor(cfg["sensor"]) or sensor
-                    applied = None  # apply the new curve right away
+                    ctl.reset(cfg)
                     print(f"settings reloaded, curve {format_curve(cfg['curve'])}", flush=True)
                 except ConfigError as e:
                     print(f"settings NOT reloaded, keeping the old ones: {e}", flush=True)
@@ -356,46 +416,26 @@ def run():
                 time.sleep(cfg["interval"])
                 continue
 
-            target = round(curve_at(cfg["curve"], t))
-            now = time.monotonic()
-            new = None
-            if t >= cfg["panic_temp"]:
-                target = 100
-            if applied is None or target == applied:
-                low_since = None
-                if applied is None:
-                    new = target
-            elif target > applied:
-                low_since = None
-                if target - applied >= cfg["min_change"] or target == 100 or t >= cfg["panic_temp"]:
-                    new = target
-            else:  # slowing down: only after a real, lasting drop
-                if t <= applied_temp - cfg["down_temp_drop"]:
-                    low_since = low_since or now
-                    if now - low_since >= cfg["down_delay"] and (
-                            applied - target >= cfg["min_change"] or target == 0):
-                        new = target
-                else:
-                    low_since = None
-
+            new = ctl.step(t, time.monotonic())
             try:
                 if new is not None:
                     ec.set_duty(pct_to_duty(new))
                     print(f"{t:.0f} °C -> fan {new} %", flush=True)
-                    applied, applied_temp, low_since = new, t, None
-                if tick % 5 == 0 or new is not None:
-                    with open(STATE, "w") as f:
-                        f.write(f"{t:.0f} {applied} {target}\n")
-                if new is None and tick % 10 == 0:
+                    ctl.applied_ok(new, t)
+                if new is None and ctl.applied is not None and tick % 10 == 0:
                     # the EC can take the fan back (e.g. after suspend): put it back
                     fans, mode = ec.fans()
-                    want = pct_to_duty(applied)
+                    rpm = max(r for _d, r in fans)
+                    want = pct_to_duty(ctl.applied)
                     if mode != 1 or any(abs(d - want) > 3 for d, _ in fans):
                         print("EC took the fan back, setting it again", flush=True)
                         ec.set_duty(want)
             except ECError as e:
                 print(f"{e}, trying again", flush=True)
                 time.sleep(1)
+            if tick % 5 == 0 or new is not None:
+                with open(STATE, "w") as f:
+                    f.write(f"{t:.0f} {ctl.applied} {ctl.target} {rpm if rpm is not None else '-'}\n")
             tick += 1
             time.sleep(cfg["interval"])
     finally:
@@ -415,8 +455,8 @@ def service_active():
 
 def model():
     try:
-        v = open("/sys/class/dmi/id/sys_vendor").read().strip()
-        p = open("/sys/class/dmi/id/product_name").read().strip()
+        v = readfile("/sys/class/dmi/id/sys_vendor").strip()
+        p = readfile("/sys/class/dmi/id/product_name").strip()
         return v, p
     except OSError:
         return "?", "?"
@@ -436,8 +476,9 @@ def cmd_status():
         print(f"fan:      {rpm} rpm (kernel)")
     if service_active():
         try:
-            t, applied, target = open(STATE).read().split()
-            print(f"daemon:   fan at {applied} % (curve target {target} % at {t} °C)")
+            t, applied, target, rpm = readfile(STATE).split()
+            print(f"daemon:   fan at {applied} % (curve target {target} % at {t} °C)"
+                  + (f", {rpm} rpm" if rpm != "-" else ""))
         except (OSError, ValueError):
             pass
         return 0
@@ -477,6 +518,9 @@ def cmd_set(arg):
 
 
 def cmd_auto():
+    if service_active():
+        die("the zenbook-fan service is controlling the fan and would take it back. "
+            "Stop it first: sudo systemctl stop zenbook-fan")
     _l = lock()  # best effort: releasing is always safe
     ok = EC().release()
     print("fan handed back to the EC" if ok else "WARNING: the EC still reports manual mode")
@@ -540,29 +584,43 @@ def show_curve(cfg):
     print(f"presets: {', '.join(names)}")
 
 
+def config_lock():
+    """Serialises config changes, so two at once can't lose one or clash."""
+    path = "/run/zenbook-fan-config.lock" if CONFIG == "/etc/zenbook-fan.conf" else CONFIG + ".lock"
+    f = open(path, "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
 def save_curve(pts):
     line = f"curve = {format_curve(pts)}\n"
-    lines = open(CONFIG).readlines() if os.path.exists(CONFIG) else []
-    for i, l in enumerate(lines):
-        if l.split("#", 1)[0].strip().startswith("curve") and "=" in l.split("#", 1)[0]:
-            lines[i] = line
-            break
-    else:
-        lines.append(line)
-    write_config("".join(lines))
+    with config_lock():
+        lines = readfile(CONFIG).splitlines(keepends=True) if os.path.exists(CONFIG) else []
+        for i, l in enumerate(lines):
+            if l.split("#", 1)[0].strip().startswith("curve") and "=" in l.split("#", 1)[0]:
+                lines[i] = line
+                break
+        else:
+            lines.append(line)
+        write_config("".join(lines))
 
 
 def write_config(text):
-    tmp = CONFIG + ".new"
-    with open(tmp, "w") as f:
-        f.write(text)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=".zenbook-fan-", suffix=".conf",
+                               dir=os.path.dirname(os.path.abspath(CONFIG)))
     try:
-        load_config(tmp)
-    except ConfigError as e:
-        os.unlink(tmp)
-        raise ConfigError(str(e).replace(tmp, CONFIG))
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, CONFIG)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        try:
+            load_config(tmp)
+        except ConfigError as e:
+            raise ConfigError(str(e).replace(tmp, CONFIG))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, CONFIG)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def apply_settings():
@@ -608,14 +666,14 @@ def edit_config():
         editor = next((e for e in ("nano", "vim", "vi") if shutil.which(e)), None)
     if not editor:
         die("no editor found: set EDITOR, like: sudo EDITOR=nano zenbook-fan curve edit")
-    text = open(CONFIG).read() if os.path.exists(CONFIG) else f"curve = {DEFAULTS['curve']}\n"
+    text = readfile(CONFIG) if os.path.exists(CONFIG) else f"curve = {DEFAULTS['curve']}\n"
     fd, path = tempfile.mkstemp(prefix="zenbook-fan-", suffix=".conf")
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
         while True:
             subprocess.call(editor.split() + [path])
-            text = open(path).read()
+            text = readfile(path)
             try:
                 write_config(text)
                 return
