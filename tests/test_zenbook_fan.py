@@ -136,9 +136,30 @@ class TestConfig(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(zf.ConfigError):
                 zf.load_config(self.path)
 
-    def test_interval_floor(self):
-        self.write("interval = 0.01\n")
-        self.assertEqual(zf.load_config(self.path)["interval"], 0.5)
+    def test_number_ranges(self):
+        for line in ["interval = 0.01", "interval = 1000", "interval = inf", "panic_temp = nan",
+                     "panic_temp = 200", "panic_temp = 20", "min_change = -5", "min_change = nan",
+                     "min_change = 101", "down_delay = -1", "down_delay = 1e9", "down_temp_drop = -inf"]:
+            self.write(line + "\n")
+            with self.subTest(line=line), self.assertRaises(zf.ConfigError):
+                zf.load_config(self.path)
+        for line in ["interval = 0.5", "interval = 10", "panic_temp = 110", "min_change = 0",
+                     "down_delay = 0", "down_temp_drop = 0"]:
+            self.write(line + "\n")
+            with self.subTest(line=line):
+                zf.load_config(self.path)
+
+    def test_sensor_setting(self):
+        self.write("sensor = hwmon6/temp1_input\n")
+        with self.assertRaises(zf.ConfigError):
+            zf.load_config(self.path)
+        with self.assertRaises(zf.ConfigError):        # absolute, but nothing to read
+            zf.write_config("sensor = /nonexistent/temp1_input\n")
+        temp = os.path.join(self.dir.name, "temp1_input")
+        with open(temp, "w") as f:
+            f.write("45000\n")
+        zf.write_config(f"sensor = {temp}\n")
+        self.assertEqual(zf.load_config(self.path)["sensor"], temp)
 
     def test_save_curve_keeps_the_rest(self):
         original = open(os.path.join(HERE, "..", "zenbook-fan.conf")).read()
@@ -158,6 +179,14 @@ class TestConfig(unittest.TestCase):
         self.assertIn("# curve = 1:1 2:2", text)
         self.assertEqual(zf.load_config(self.path)["curve"], [(40, 10), (90, 100)])
         self.assertEqual(zf.load_config(self.path)["min_change"], 10)
+
+    def test_save_curve_no_trailing_newline(self):
+        self.write("min_change = 10\nsensor = auto")      # no newline at the end, no curve line
+        zf.save_curve(zf.parse_curve("40:10 90:100"))
+        c = zf.load_config(self.path)
+        self.assertEqual(c["sensor"], "auto")
+        self.assertEqual(c["curve"], [(40, 10), (90, 100)])
+        self.assertEqual(c["min_change"], 10)
 
     def test_save_curve_creates_file(self):
         zf.save_curve(zf.parse_curve("40:10 90:100"))
@@ -404,12 +433,79 @@ class TestECProtocol(unittest.TestCase):
         with self.assertRaises(zf.ECError):
             fake_ec(f).read(0x30)
 
+    def test_set_and_verify(self):
+        f = FakeEC()
+        self.assertIsNone(zf.set_and_verify(fake_ec(f), 30))
+        self.assertEqual(f.duty, [zf.pct_to_duty(30)] * 2)
+
+    def test_set_and_verify_catches_ignored_writes(self):
+        f = FakeEC()
+        real = f.write_data
+
+        def ignore_duty(b):            # an EC that doesn't keep what we write to 0x35
+            real(b)
+            if f.log and f.log[-1][0] == 0x35:
+                f.duty = [0] * len(f.duty)
+        f.write_data = ignore_duty
+        self.assertIn("didn't keep the duty", zf.set_and_verify(fake_ec(f), 30))
+
+    def test_set_and_verify_catches_no_manual_mode(self):
+        f = FakeEC()
+        real = f.write_data
+
+        def ignore_mode(b):
+            real(b)
+            f.regs[0x31] = 0
+        f.write_data = ignore_mode
+        self.assertIn("manual mode", zf.set_and_verify(fake_ec(f), 30))
+
+    def test_tach_ignores_impossible_values(self):
+        f = FakeEC()
+        f.rpm = [0xFFFF, 3000]
+        self.assertEqual(zf.tach(fake_ec(f)), 3000)
+        f.rpm = [0xFFFF, 0xFFFF]
+        self.assertEqual(zf.tach(fake_ec(f)), 0)
+
     def test_percent_duty(self):
         self.assertEqual(zf.pct_to_duty(0), 0)
         self.assertEqual(zf.pct_to_duty(100), 255)
         self.assertEqual(zf.pct_to_duty(54), 138)
         for p in range(101):
             self.assertEqual(zf.duty_to_pct(zf.pct_to_duty(p)), p)
+
+
+class TestGuards(unittest.TestCase):
+    def test_no_port_io_off_asus(self):
+        old = zf.model
+        zf.model = lambda: ("Dell Inc.", "XPS")
+        try:
+            with self.assertRaises(SystemExit):
+                zf.EC()
+        finally:
+            zf.model = old
+
+    def test_auto_leaves_another_instance_alone(self):
+        d = tempfile.TemporaryDirectory()
+        old = (zf.LOCK, zf.service_active, zf.EC)
+        zf.LOCK = os.path.join(d.name, "lock")
+        zf.service_active = lambda: False
+        touched = []
+        zf.EC = lambda: touched.append(1)
+        try:
+            held = zf.lock()          # another zenbook-fan holds it
+            self.assertIsNotNone(held)
+            with self.assertRaises(SystemExit):
+                zf.cmd_auto()
+            self.assertEqual(touched, [])
+        finally:
+            zf.LOCK, zf.service_active, zf.EC = old
+            held.close()
+            d.cleanup()
+
+    def test_set_rejects_bad_percent(self):
+        for bad in ["-1", "101", "abc", "50.5"]:
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                zf.cmd_set(bad)
 
 
 if __name__ == "__main__":

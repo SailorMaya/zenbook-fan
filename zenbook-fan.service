@@ -6,17 +6,28 @@ StartLimitIntervalSec=60
 StartLimitBurst=20
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 ExecStart=/usr/local/bin/zenbook-fan run
 ExecReload=/bin/kill -HUP $MAINPID
 # also after a crash: never leave the fan stuck at a fixed speed
 ExecStopPost=-/usr/local/bin/zenbook-fan auto
-Restart=on-failure
+Restart=always
 RestartSec=5
+
+# it only needs raw I/O port access (/dev/port) and to read /sys and /etc
+CapabilityBoundingSet=CAP_SYS_RAWIO
+NoNewPrivileges=yes
+ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes
-ProtectSystem=full
-NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target

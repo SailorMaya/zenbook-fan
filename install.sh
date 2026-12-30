@@ -81,14 +81,6 @@ fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' </dev/null ||
     fail "needs Python 3.8 or newer (found $(python3 --version 2>&1))."
 
-# ------------------------------------------------------------ other fan daemons would fight over the fan
-# (zenbook-fan check below also refuses if anything else has the fan in manual mode)
-svc=asus-fan-control-ec.service
-if systemctl is-enabled --quiet "$svc" 2>/dev/null || systemctl is-active --quiet "$svc" 2>/dev/null; then
-    say "disabling $svc (it controls the same fan)"
-    systemctl disable --now "$svc" </dev/null || true
-fi
-
 # ------------------------------------------------------------ fetch
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -110,14 +102,27 @@ for f in zenbook-fan zenbook-fan.service zenbook-fan.conf; do
 done
 python3 "$TMP/zenbook-fan" version </dev/null >/dev/null || fail "the downloaded zenbook-fan doesn't run."
 
-# ------------------------------------------------------------ check before enabling anything
-WAS_RUNNING=0
-systemctl is-active --quiet zenbook-fan.service 2>/dev/null && WAS_RUNNING=1
-systemctl stop zenbook-fan.service 2>/dev/null || true
-say "checking the EC (the fan spins up for a few seconds)"
+# ------------------------------------------------------------ check before changing anything
+# asus-fan-control-ec's daemon drives the same fan: stop it for the check, and only
+# disable it once zenbook-fan runs. (zenbook-fan check also refuses if anything else
+# has the fan in manual mode.)
+OTHER=asus-fan-control-ec.service
+OTHER_ACTIVE=0 OTHER_ENABLED=0 WAS_RUNNING=0
+if systemctl is-active --quiet "$OTHER" 2>/dev/null; then OTHER_ACTIVE=1; fi
+if systemctl is-enabled --quiet "$OTHER" 2>/dev/null; then OTHER_ENABLED=1; fi
+if systemctl is-active --quiet zenbook-fan.service 2>/dev/null; then WAS_RUNNING=1; fi
+if [ "$OTHER_ACTIVE" -eq 1 ]; then systemctl stop "$OTHER" </dev/null; fi
+systemctl stop zenbook-fan.service </dev/null 2>/dev/null || true
+
+put_back() {  # after a failure: everything as it was
+    if [ "$OTHER_ACTIVE" -eq 1 ]; then systemctl start "$OTHER" </dev/null || true; fi
+    if [ "$WAS_RUNNING" -eq 1 ]; then systemctl start zenbook-fan.service </dev/null || true; fi
+}
+
+say "checking the EC (the fan speeds up and down for 10-20 s)"
 if ! python3 "$TMP/zenbook-fan" check </dev/null; then
+    put_back
     if [ "$WAS_RUNNING" -eq 1 ]; then
-        systemctl start zenbook-fan.service || true
         fail "check failed, so nothing was changed. The zenbook-fan you already had is running again."
     fi
     fail "check failed, so nothing was installed."
@@ -132,9 +137,20 @@ else
     install -Dm644 "$TMP/zenbook-fan.conf" "$CONF"
 fi
 systemctl daemon-reload
-systemctl enable --now zenbook-fan.service
+systemctl enable --now zenbook-fan.service </dev/null
 sleep 2
-systemctl is-active --quiet zenbook-fan.service || fail "the service didn't start: journalctl -u zenbook-fan"
+if ! systemctl is-active --quiet zenbook-fan.service; then
+    if [ "$OTHER_ACTIVE" -eq 1 ] || [ "$OTHER_ENABLED" -eq 1 ]; then
+        systemctl disable --now zenbook-fan.service </dev/null || true
+        systemctl start "$OTHER" </dev/null || true
+        fail "zenbook-fan didn't start, so $OTHER is running again. Why: journalctl -u zenbook-fan"
+    fi
+    fail "the service didn't start (the EC keeps the fan meanwhile). Why: journalctl -u zenbook-fan"
+fi
+if [ "$OTHER_ENABLED" -eq 1 ]; then
+    systemctl disable "$OTHER" </dev/null 2>/dev/null || true
+    say "disabled $OTHER, zenbook-fan replaces it (to undo: systemctl enable --now $OTHER)"
+fi
 
 say "done. zenbook-fan runs now and at every boot."
 "$BIN" status </dev/null | sed 's/^/   /'
