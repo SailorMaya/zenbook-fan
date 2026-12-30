@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+# zenbook-fan: a fan curve for ASUS laptops whose fan Linux can't control
+# (no pwm1 in the asus hwmon driver), by writing the duty to the embedded
+# controller directly.
+#
+# https://github.com/SailorMaya/zenbook-fan  ·  MIT license
+#
+# The EC protocol (ports 0x25C/0x25D, command 0xDD, registers 0x30-0x35) was
+# reverse engineered and documented by Keyitdev in asus-fan-control-ec:
+# https://github.com/Keyitdev/asus-fan-control-ec/blob/main/HOW-IT-WORKS.md
+# This file is an independent implementation of that protocol.
+
+import fcntl
+import glob
+import os
+import signal
+import sys
+import time
+
+VERSION = "1.0.0"
+CONFIG = "/etc/zenbook-fan.conf"
+LOCK = "/run/zenbook-fan.lock"
+STATE = "/run/zenbook-fan.state"
+
+DATA_PORT = 0x25C
+CMD_PORT = 0x25D
+OBF, IBF = 0x01, 0x02
+PREAMBLE = 0xFF
+CMD_VERSION = 0xBB
+CMD_TABLE = 0xDD
+TBL_READ, TBL_WRITE = 0x02, 0x82
+REG_FAN_COUNT = 0x30
+REG_MODE = 0x31      # 0 = EC's own curve, 1 = manual. One bit for all fans.
+REG_FAN_SELECT = 0x32
+REG_RPM_LO = 0x33
+REG_RPM_HI = 0x34
+REG_DUTY = 0x35      # 0-255, per fan
+
+DEFAULTS = {
+    # temperature °C : fan %, straight lines in between
+    "curve": "50:0 55.7:10 64.3:30 69.9:52 80:80 90:92 95:96 100:100",
+    "min_change": "15",        # skip duty changes smaller than this (%), except to 0 or 100
+    "down_temp_drop": "6",     # slow down only once the temperature fell this much (°C) ...
+    "down_delay": "30",        # ... and stayed down this long (s)
+    "panic_temp": "95",        # at or above this, 100 % right away
+    "interval": "1",           # seconds between checks
+    "sensor": "auto",          # auto = coretemp "Package id 0", or a path to a *_input file
+}
+
+
+class ECError(Exception):
+    pass
+
+
+def die(msg, code=1):
+    print(f"zenbook-fan: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- EC access
+
+class EC:
+    """The private fan-control channel of the ASUS EC, through /dev/port."""
+
+    def __init__(self):
+        try:
+            self.fd = os.open("/dev/port", os.O_RDWR)
+        except PermissionError:
+            die("needs root (sudo).")
+        except OSError as e:
+            die(f"can't open /dev/port: {e.strerror}. Is the kernel locked down (Secure Boot)?")
+        self._count = None
+
+    def _in(self, port):
+        return os.pread(self.fd, 1, port)[0]
+
+    def _out(self, port, val):
+        os.pwrite(self.fd, bytes([val]), port)
+
+    def _wait(self, bit, want_set, what):
+        for _ in range(1000):
+            if bool(self._in(CMD_PORT) & bit) == want_set:
+                return
+            time.sleep(0.0001)
+        raise ECError(f"EC timeout: {what}")
+
+    def _drain(self):
+        for _ in range(1000):
+            if not self._in(CMD_PORT) & OBF:
+                return
+            self._in(DATA_PORT)
+            time.sleep(0.0001)
+        raise ECError("EC timeout: stale output never cleared")
+
+    def _xact_once(self, cmd, payload, want):
+        self._drain()
+        self._wait(IBF, False, "busy before command")
+        self._out(CMD_PORT, PREAMBLE)
+        self._wait(IBF, False, "preamble")
+        self._out(CMD_PORT, cmd)
+        for b in payload:
+            self._wait(IBF, False, "payload")
+            self._out(DATA_PORT, b)
+        self._wait(IBF, False, "after payload")
+        if not want:
+            return None
+        self._wait(OBF, True, "no reply")
+        return self._in(DATA_PORT)
+
+    def xact(self, cmd, payload, want):
+        err = None
+        for _ in range(3):
+            try:
+                return self._xact_once(cmd, payload, want)
+            except ECError as e:
+                err = e
+        raise err
+
+    def read(self, reg):
+        return self.xact(CMD_TABLE, (TBL_READ, reg, 0), True)
+
+    def write(self, reg, val):
+        self.xact(CMD_TABLE, (TBL_WRITE, reg, val & 0xFF), False)
+        time.sleep(0.02)
+
+    def version(self):
+        return self.xact(CMD_VERSION, (0x50,), True)
+
+    def fan_count(self):
+        if self._count is None:
+            n = self.read(REG_FAN_COUNT)
+            if n not in (1, 2):
+                raise ECError(f"EC reports {n} fans (expected 1 or 2): this isn't the EC this tool knows")
+            self._count = n
+        return self._count
+
+    def set_duty(self, duty):
+        """Manual mode, every fan at duty (0-255). The mode bit goes first,
+        or the EC's curve overwrites the duty; the fan is selected again
+        after it because the mode write can lose the selection."""
+        for i in range(self.fan_count()):
+            self.write(REG_FAN_SELECT, i)
+            self.write(REG_MODE, 1)
+            self.write(REG_FAN_SELECT, i)
+            self.write(REG_DUTY, duty)
+
+    def release(self):
+        """Hand every fan back to the EC's own curve."""
+        for _ in range(2):
+            for i in range(self.fan_count()):
+                self.write(REG_FAN_SELECT, i)
+                self.write(REG_MODE, 0)
+            if self.read(REG_MODE) == 0:
+                return True
+        return False
+
+    def fans(self):
+        """[(duty, ec_rpm)] per fan, and the mode bit."""
+        out = []
+        for i in range(self.fan_count()):
+            self.write(REG_FAN_SELECT, i)
+            duty = self.read(REG_DUTY)
+            rpm = (self.read(REG_RPM_HI) << 8) | self.read(REG_RPM_LO)
+            out.append((duty, rpm))
+        return out, self.read(REG_MODE)
+
+
+def lock():
+    """One EC user at a time: the daemon holds this for good, CLI calls briefly."""
+    f = open(LOCK, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
+    return f
+
+
+def pct_to_duty(p):
+    return round(p * 255 / 100)
+
+
+def duty_to_pct(d):
+    return round(d * 100 / 255)
+
+
+# ---------------------------------------------------------------- sensors
+
+def hwmon(name):
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        try:
+            if open(f"{d}/name").read().strip() == name:
+                return d
+        except OSError:
+            pass
+    return None
+
+
+def find_temp_sensor(setting):
+    if setting != "auto":
+        return setting
+    d = hwmon("coretemp")
+    if d:
+        for lbl in sorted(glob.glob(f"{d}/temp*_label")):
+            if open(lbl).read().strip().startswith("Package id"):
+                return lbl.replace("_label", "_input")
+    for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+        try:
+            if open(f"{z}/type").read().strip() == "x86_pkg_temp":
+                return f"{z}/temp"
+        except OSError:
+            pass
+    return None
+
+
+def read_temp(path):
+    return int(open(path).read()) / 1000
+
+
+def kernel_rpm():
+    """Fan speed from the asus hwmon driver (read-only, but trustworthy)."""
+    d = hwmon("asus")
+    if d and os.path.exists(f"{d}/fan1_input"):
+        try:
+            return int(open(f"{d}/fan1_input").read())
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+# ---------------------------------------------------------------- config
+
+def load_config(path=CONFIG):
+    cfg = dict(DEFAULTS)
+    if os.path.exists(path):
+        for n, line in enumerate(open(path), 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if "=" not in line:
+                die(f"{path}:{n}: expected key = value")
+            k, v = (s.strip() for s in line.split("=", 1))
+            if k not in DEFAULTS:
+                die(f"{path}:{n}: unknown setting '{k}'")
+            cfg[k] = v
+    try:
+        pts = []
+        for p in cfg["curve"].split():
+            t, f = p.split(":")
+            pts.append((float(t), max(0.0, min(100.0, float(f)))))
+        pts.sort()
+        if not pts:
+            raise ValueError
+        cfg["curve"] = pts
+        for k in ("min_change", "down_temp_drop", "down_delay", "panic_temp", "interval"):
+            cfg[k] = float(cfg[k])
+    except ValueError:
+        die(f"{path}: bad value (curve is 'temp:percent temp:percent ...', the rest are numbers)")
+    cfg["interval"] = max(0.5, cfg["interval"])
+    return cfg
+
+
+def curve_at(pts, t):
+    if t <= pts[0][0]:
+        return pts[0][1]
+    for (t0, f0), (t1, f1) in zip(pts, pts[1:]):
+        if t <= t1:
+            return f0 + (f1 - f0) * (t - t0) / (t1 - t0)
+    return pts[-1][1]
+
+
+# ---------------------------------------------------------------- daemon
+
+def run():
+    cfg = load_config()
+    sensor = find_temp_sensor(cfg["sensor"])
+    if not sensor:
+        die("no CPU temperature sensor found (coretemp). Set 'sensor =' in " + CONFIG)
+    held = lock()
+    if not held:
+        die("another zenbook-fan is already controlling the fan.")
+    ec = EC()
+    ec.fan_count()
+
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    print(f"zenbook-fan {VERSION}: {ec.fan_count()} fan(s), sensor {sensor}", flush=True)
+    applied = None          # % last written
+    applied_temp = None     # temperature when it was written
+    low_since = None        # when the temperature first fell far enough to slow down
+    temp_fails = 0
+    tick = 0
+    try:
+        while not stopping:
+            try:
+                t = read_temp(sensor)
+                temp_fails = 0
+            except (OSError, ValueError):
+                temp_fails += 1
+                if temp_fails >= 5:
+                    print("can't read the temperature, giving the fan back to the EC", flush=True)
+                    return 1
+                time.sleep(cfg["interval"])
+                continue
+
+            target = round(curve_at(cfg["curve"], t))
+            now = time.monotonic()
+            new = None
+            if t >= cfg["panic_temp"]:
+                target = 100
+            if applied is None or target == applied:
+                low_since = None
+                if applied is None:
+                    new = target
+            elif target > applied:
+                low_since = None
+                if target - applied >= cfg["min_change"] or target == 100 or t >= cfg["panic_temp"]:
+                    new = target
+            else:  # slowing down: only after a real, lasting drop
+                if t <= applied_temp - cfg["down_temp_drop"]:
+                    low_since = low_since or now
+                    if now - low_since >= cfg["down_delay"] and (
+                            applied - target >= cfg["min_change"] or target == 0):
+                        new = target
+                else:
+                    low_since = None
+
+            try:
+                if new is not None:
+                    ec.set_duty(pct_to_duty(new))
+                    print(f"{t:.0f} °C -> fan {new} %", flush=True)
+                    applied, applied_temp, low_since = new, t, None
+                if tick % 5 == 0 or new is not None:
+                    with open(STATE, "w") as f:
+                        f.write(f"{t:.0f} {applied} {target}\n")
+                elif tick % 10 == 0:
+                    # the EC can take the fan back (e.g. after suspend): put it back
+                    fans, mode = ec.fans()
+                    want = pct_to_duty(applied)
+                    if mode != 1 or any(abs(d - want) > 3 for d, _ in fans):
+                        print("EC took the fan back, setting it again", flush=True)
+                        ec.set_duty(want)
+            except ECError as e:
+                print(f"{e}, trying again", flush=True)
+                time.sleep(1)
+            tick += 1
+            time.sleep(cfg["interval"])
+    finally:
+        try:
+            ok = ec.release()
+            print("fan handed back to the EC" if ok else "WARNING: the EC didn't take the fan back", flush=True)
+        except ECError as e:
+            print(f"WARNING: couldn't hand the fan back to the EC: {e}", flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+def service_active():
+    return os.system("systemctl is-active --quiet zenbook-fan.service 2>/dev/null") == 0
+
+
+def model():
+    try:
+        v = open("/sys/class/dmi/id/sys_vendor").read().strip()
+        p = open("/sys/class/dmi/id/product_name").read().strip()
+        return v, p
+    except OSError:
+        return "?", "?"
+
+
+def cmd_status():
+    vendor, product = model()
+    cfg = load_config()
+    sensor = find_temp_sensor(cfg["sensor"])
+    print(f"model:    {vendor} {product}")
+    print(f"service:  {'running' if service_active() else 'not running'}")
+    if sensor:
+        t = read_temp(sensor)
+        print(f"cpu:      {t:.0f} °C (curve says {round(curve_at(cfg['curve'], t))} %)")
+    rpm = kernel_rpm()
+    if rpm:
+        print(f"fan:      {rpm} rpm (kernel)")
+    if service_active():
+        try:
+            t, applied, target = open(STATE).read().split()
+            print(f"daemon:   fan at {applied} % (curve target {target} % at {t} °C)")
+        except (OSError, ValueError):
+            pass
+        return 0
+    if os.geteuid() != 0:
+        print("(run with sudo to read the EC too)")
+        return 0
+    _l = lock()
+    if not _l:
+        return 0
+    ec = EC()
+    fans, mode = ec.fans()
+    print(f"control:  {'manual (zenbook-fan or another tool)' if mode else 'EC automatic'}")
+    for i, (d, r) in enumerate(fans):
+        print(f"fan{i}:     duty {d}/255 ({duty_to_pct(d)} %), {r} rpm")
+    return 0
+
+
+def need_exclusive():
+    if service_active():
+        die("the zenbook-fan service is controlling the fan. Stop it first: sudo systemctl stop zenbook-fan")
+    l = lock()
+    if not l:
+        die("another zenbook-fan is controlling the fan.")
+    return l
+
+
+def cmd_set(arg):
+    try:
+        p = int(arg)
+        assert 0 <= p <= 100
+    except (ValueError, AssertionError):
+        die("set takes a percent, 0-100")
+    _l = need_exclusive()
+    EC().set_duty(pct_to_duty(p))
+    print(f"fan set to {p} %, until 'zenbook-fan auto', a reboot or the service starts")
+    return 0
+
+
+def cmd_auto():
+    _l = lock()  # best effort: releasing is always safe
+    ok = EC().release()
+    print("fan handed back to the EC" if ok else "WARNING: the EC still reports manual mode")
+    return 0 if ok else 1
+
+
+def cmd_check(spin=True):
+    """Is this the EC we know, and does a duty write really move the fan?"""
+    vendor, product = model()
+    print(f"model: {vendor} {product}")
+    if "ASUS" not in vendor.upper():
+        die("not an ASUS laptop, stopping.", 2)
+    _l = need_exclusive()
+    ec = EC()
+    try:
+        ver = ec.version()
+        n = ec.fan_count()
+        mode = ec.read(REG_MODE)
+    except ECError as e:
+        die(f"the EC doesn't answer the fan protocol ({e}). This laptop isn't supported.", 2)
+    if mode not in (0, 1):
+        die(f"the mode register reads {mode}, expected 0 or 1. Not supported.", 2)
+    print(f"EC: table version {ver}, {n} fan(s), {'manual' if mode else 'automatic'} mode")
+    if not spin:
+        return 0
+    print("spin test: fan to 60 % for up to 15 s ...", flush=True)
+    seen = 0
+    try:
+        ec.set_duty(pct_to_duty(60))
+        for _ in range(15):
+            time.sleep(1)
+            fans, _m = ec.fans()
+            seen = max([seen, kernel_rpm() or 0] + [r for _d, r in fans])
+            if seen > 1000:
+                break
+    finally:
+        ec.release()
+    if seen > 1000:
+        print(f"OK: the fan reached {seen} rpm and was handed back to the EC")
+        return 0
+    die(f"the fan didn't spin up (max {seen} rpm). Not supported, nothing was left changed.", 3)
+
+
+USAGE = """usage: zenbook-fan <command>
+
+  status        temperature, fan speed and who controls the fan
+  check         check this laptop is supported, with a short spin test
+  set PERCENT   fixed fan speed (stop the service first)
+  auto          give the fan back to the EC's own control
+  run           the curve daemon (the systemd service runs this)
+  version
+
+settings: /etc/zenbook-fan.conf, then: sudo systemctl restart zenbook-fan"""
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "version":
+        print(VERSION)
+        return 0
+    if cmd == "status":
+        return cmd_status()
+    if os.geteuid() != 0:
+        die(f"'{cmd}' needs root: sudo zenbook-fan {cmd}")
+    try:
+        if cmd == "run":
+            return run()
+        if cmd == "check":
+            return cmd_check(spin="--no-spin" not in rest)
+        if cmd == "set" and len(rest) == 1:
+            return cmd_set(rest[0])
+        if cmd == "auto":
+            return cmd_auto()
+    except ECError as e:
+        die(str(e))
+    print(USAGE, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

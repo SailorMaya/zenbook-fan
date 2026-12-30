@@ -1,0 +1,18 @@
+[Unit]
+Description=zenbook-fan: fan curve through the ASUS embedded controller
+Documentation=https://github.com/SailorMaya/zenbook-fan
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/zenbook-fan run
+# also after a crash: never leave the fan stuck at a fixed speed
+ExecStopPost=-/usr/local/bin/zenbook-fan auto
+Restart=on-failure
+RestartSec=5
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
