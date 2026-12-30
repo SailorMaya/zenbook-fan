@@ -8,11 +8,11 @@ A working fan curve for the **ASUS ZenBook UX533FN** (i5-8265U, MX150) on Linux.
 curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install.sh | sudo sh
 ```
 
-On this laptop the fan can stay off even when the CPU gets hot, and normal fan tools can't control it. zenbook-fan runs your own curve on it instead.
+On this laptop the fan can stay off even when the CPU gets hot, and the usual Linux fan tools can't control it. zenbook-fan runs your own fan curve on it instead.
 
 ## The problem
 
-Linux's `asus` hwmon driver only gives this laptop's fan a `fan1_input` (which reads 0 here, even with the fan running) and a `pwm1_enable` mode switch. There is no `pwm1`, so tools that control fans through hwmon (fancontrol, CoolerControl on its own) have nothing to set a speed with.
+Linux's `asus` hwmon driver only gives this laptop's fan a `fan1_input` (which reads 0, even with the fan running) and a `pwm1_enable` mode switch. There is no `pwm1`, so tools that control fans through hwmon, like fancontrol or CoolerControl, can see the fan but have nothing to set a speed with.
 
 ## How it works
 
@@ -52,13 +52,23 @@ The installer:
 
 1. checks that this is an ASUS laptop on the tested list, and that the kernel isn't locked down (Secure Boot blocks direct port access)
 2. installs `python3` from your distro if it's missing (pacman, apt, dnf or zypper)
-3. disables `asus-fan-control-ec.service` if you have it. It stops if CoolerControl's custom-device plugin is driving the fan, because the two would fight.
-4. runs `zenbook-fan check`. That one checks that the EC answers the fan protocol the way it should, then spins the fan to 60 % for a few seconds and reads the tachometer back. If anything is off, it stops before installing anything, and the EC keeps the fan.
-5. installs `/usr/local/bin/zenbook-fan`, `/etc/zenbook-fan.conf` (it keeps yours on a reinstall) and `zenbook-fan.service`, and starts the service, also at every boot
+3. runs `zenbook-fan check`. That one checks that the EC answers the fan protocol the way it should, and that no other program is already controlling the fan. Then it spins the fan to 60 % for a few seconds and reads the tachometer back. If anything is off, it stops before installing anything, and the EC keeps the fan.
+4. installs `/usr/local/bin/zenbook-fan`, `/etc/zenbook-fan.conf` (it keeps yours on a reinstall) and `zenbook-fan.service`, and starts the service, also at every boot
 
-Running it again updates zenbook-fan. Or install from a clone: `git clone … && sudo sh zenbook-fan/install.sh`.
+Running it again updates zenbook-fan. To install from a clone instead:
 
-**Other ASUS models:** if your fan doesn't work under Linux either, you can try `… | sudo sh -s -- --force`. The spin test still has to pass. If it works, please open an issue with your model so it can go on the list.
+```sh
+git clone https://github.com/SailorMaya/zenbook-fan
+sudo sh zenbook-fan/install.sh
+```
+
+**Other ASUS models:** the installer only goes ahead on tested models. If your ASUS laptop has the same problem, you can try it with `--force`. The spin test still has to pass, so nothing gets installed if the fan doesn't respond:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install.sh | sudo sh -s -- --force
+```
+
+If it works, please open an issue with your model so it can go on the list.
 
 ## Use
 
@@ -94,13 +104,17 @@ sensor = auto         # coretemp package temperature, or a path to a *_input fil
 curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install.sh | sudo sh -s -- --uninstall
 ```
 
-This hands the fan back to the EC and removes everything except `/etc/zenbook-fan.conf`. Use `--purge` to remove that too.
+This hands the fan back to the EC and removes everything except `/etc/zenbook-fan.conf`. To remove that too:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install.sh | sudo sh -s -- --purge
+```
 
 ## Notes
 
 - The EC reports two fans. On the UX533FN only `fan1` has a tachometer. zenbook-fan sets both, like the EC does.
 - It's only x86_64 and only systemd.
-- Using a GPU-heavy load? The curve follows the CPU temperature. On this laptop the CPU and the MX150 share the heatsink, so that's usually enough.
+- Using a GPU-heavy load? The curve follows the CPU temperature. On the UX533FN the CPU and the MX150 share the heatsink, so that's usually enough.
 
 ## Credits
 

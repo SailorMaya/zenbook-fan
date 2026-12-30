@@ -452,6 +452,10 @@ def cmd_check(spin=True):
     if mode not in (0, 1):
         die(f"the mode register reads {mode}, expected 0 or 1. Not supported.", 2)
     print(f"EC: table version {ver}, {n} fan(s), {'manual' if mode else 'automatic'} mode")
+    if mode == 1:
+        die("the fan is already in manual mode, so another program is probably controlling it "
+            "(another fan tool or daemon). Stop that program, run 'sudo zenbook-fan auto', "
+            "and try again.", 4)
     if not spin:
         return 0
     print("spin test: fan to 60 % for up to 15 s ...", flush=True)

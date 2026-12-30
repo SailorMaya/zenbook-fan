@@ -3,7 +3,9 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install.sh | sudo sh
 #
-# Options (after "sh -s --" when piped, e.g. "| sudo sh -s -- --uninstall"):
+# Options go after "sh -s --", e.g.
+#   curl -fsSL https://raw.githubusercontent.com/SailorMaya/zenbook-fan/main/install.sh | sudo sh -s -- --uninstall
+#
 #   --force       install on an ASUS model that isn't on the tested list
 #                 (the spin test still has to pass)
 #   --uninstall   remove zenbook-fan and give the fan back to the EC
@@ -55,7 +57,8 @@ if [ "$TESTED_OK" -eq 0 ]; then
     if [ "$FORCE" -eq 1 ]; then
         warn "$PRODUCT isn't tested. Going on because of --force; the spin test decides."
     else
-        fail "$PRODUCT isn't on the tested list ($TESTED). If its fan doesn't work under Linux either, you can try: ... | sudo sh -s -- --force"
+        fail "$PRODUCT isn't on the tested list ($TESTED). If its fan has the same problem, you can try it anyway (the spin test still has to pass):
+   curl -fsSL $REPO_RAW/install.sh | sudo sh -s -- --force"
     fi
 fi
 say "found $VENDOR $PRODUCT"
@@ -75,19 +78,14 @@ if ! command -v python3 >/dev/null; then
     fi
 fi
 
-# ------------------------------------------------------------ other fan tools would fight over the fan
-if systemctl list-unit-files asus-fan-control-ec.service >/dev/null 2>&1 &&
-   systemctl list-unit-files asus-fan-control-ec.service | grep -q asus-fan-control-ec; then
-    if systemctl is-enabled --quiet asus-fan-control-ec.service 2>/dev/null ||
-       systemctl is-active --quiet asus-fan-control-ec.service 2>/dev/null; then
-        say "disabling asus-fan-control-ec.service (its own curve would fight zenbook-fan)"
-        systemctl disable --now asus-fan-control-ec.service || true
+# ------------------------------------------------------------ other fan daemons would fight over the fan
+# (zenbook-fan check below also refuses if anything else has the fan in manual mode)
+for svc in asus-fan-control-ec.service; do
+    if systemctl is-enabled --quiet "$svc" 2>/dev/null || systemctl is-active --quiet "$svc" 2>/dev/null; then
+        say "disabling $svc (it controls the same fan)"
+        systemctl disable --now "$svc" || true
     fi
-fi
-CC_PLUGIN=/etc/coolercontrol/plugins/custom-device/config.json
-if [ -f "$CC_PLUGIN" ] && grep -q 'asus-fan-control-ec' "$CC_PLUGIN" && systemctl is-active --quiet coolercontrold 2>/dev/null; then
-    fail "CoolerControl drives this fan through its custom-device plugin ($CC_PLUGIN), and would fight zenbook-fan. Remove that device from the plugin (or stop coolercontrold), then run this again."
-fi
+done
 
 # ------------------------------------------------------------ fetch
 TMP=$(mktemp -d)
@@ -109,7 +107,7 @@ python3 "$TMP/zenbook-fan" version >/dev/null || fail "the downloaded zenbook-fa
 # ------------------------------------------------------------ check before enabling anything
 systemctl stop zenbook-fan.service 2>/dev/null || true
 say "checking the EC (the fan spins up for a few seconds)"
-python3 "$TMP/zenbook-fan" check || fail "check failed. Nothing was installed and the EC has the fan."
+python3 "$TMP/zenbook-fan" check || fail "check failed, so nothing was installed."
 
 # ------------------------------------------------------------ install
 install -Dm755 "$TMP/zenbook-fan" "$BIN"
