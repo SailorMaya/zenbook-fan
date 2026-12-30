@@ -77,26 +77,78 @@ zenbook-fan status            # temperature, fan speed, who controls the fan
 sudo zenbook-fan check        # the support check and spin test
 sudo zenbook-fan set 60       # a fixed speed (stop the service first)
 sudo zenbook-fan auto         # hand the fan back to the EC
+zenbook-fan curve             # the fan curve (see below to change it)
 journalctl -u zenbook-fan     # each speed change is logged
 ```
 
-## The curve
+## Change the fan curve
 
-Edit `/etc/zenbook-fan.conf`, then run `sudo systemctl restart zenbook-fan`. The default is the curve that works well on this laptop:
+The curve maps the CPU temperature to a fan speed, with straight lines between the points. Changes apply right away, so there's no need to restart anything.
 
-| CPU °C | ≤ 50 | 55.7 | 64.3 | 69.9 | 80 | 90 | 95 | 100 |
-|---|---|---|---|---|---|---|---|---|
-| fan % | 0 | 10 | 30 | 52 | 80 | 92 | 96 | 100 |
+**See the curve** (works without sudo):
+
+```sh
+zenbook-fan curve
+```
+
+```
+     °C   fan
+     50    0 %
+   55.7   10 %  ██
+   64.3   30 %  ████████
+   69.9   52 %  █████████████
+     80   80 %  ████████████████████
+     90   92 %  ███████████████████████
+     95   96 %  ████████████████████████
+    100  100 %  █████████████████████████
+
+now 42 °C -> 0 %
+presets: balanced (default) <- now, quiet, cool
+```
+
+**Pick a preset:**
+
+```sh
+sudo zenbook-fan curve preset quiet      # fan off until 55 °C, ramps up slowly
+sudo zenbook-fan curve preset balanced   # the default
+sudo zenbook-fan curve preset cool       # starts at 40 °C, full speed at 85 °C
+```
+
+| preset | curve (°C:%) |
+|---|---|
+| balanced | 50:0 55.7:10 64.3:30 69.9:52 80:80 90:92 95:96 100:100 |
+| quiet | 55:0 62:15 70:35 78:55 85:75 92:100 |
+| cool | 40:0 45:20 55:40 65:60 75:85 85:100 |
+
+**Set your own** as `temperature:percent` points, at least two. The fan stays at the first point's speed below it and at the last point's speed above it:
+
+```sh
+sudo zenbook-fan curve set 50:0 60:25 70:50 80:80 90:100
+```
+
+**Go back to the default:**
+
+```sh
+sudo zenbook-fan curve reset
+```
+
+**Change everything else too:** this opens `/etc/zenbook-fan.conf` in your editor. Bad values are caught before anything is saved.
+
+```sh
+sudo zenbook-fan curve edit
+```
 
 ```ini
 curve = 50:0 55.7:10 64.3:30 69.9:52 80:80 90:92 95:96 100:100
-min_change = 15       # %
-down_temp_drop = 6    # °C
-down_delay = 30       # s
-panic_temp = 95       # °C
-interval = 1          # s
+min_change = 15       # %, smaller changes are skipped (except to 0 or 100 %)
+down_temp_drop = 6    # °C the CPU must cool before the fan slows down ...
+down_delay = 30       # ... and for how many seconds
+panic_temp = 95       # °C, full speed at or above this, whatever the curve says
+interval = 1          # seconds between checks
 sensor = auto         # coretemp package temperature, or a path to a *_input file
 ```
+
+If you edit the file some other way, apply it with `sudo systemctl reload zenbook-fan`.
 
 ## Uninstall
 

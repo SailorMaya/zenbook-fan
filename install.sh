@@ -127,7 +127,7 @@ say "done. zenbook-fan runs now and at every boot."
 cat <<EOF
 
    status:     zenbook-fan status
-   curve:      $CONF, then: sudo systemctl restart zenbook-fan
+   curve:      zenbook-fan curve  (sudo zenbook-fan curve preset quiet|balanced|cool, curve set, curve edit)
    log:        journalctl -u zenbook-fan
    uninstall:  curl -fsSL $REPO_RAW/install.sh | sudo sh -s -- --uninstall
 EOF

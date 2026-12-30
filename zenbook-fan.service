@@ -5,6 +5,7 @@ Documentation=https://github.com/SailorMaya/zenbook-fan
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/zenbook-fan run
+ExecReload=/bin/kill -HUP $MAINPID
 # also after a crash: never leave the fan stuck at a fixed speed
 ExecStopPost=-/usr/local/bin/zenbook-fan auto
 Restart=on-failure

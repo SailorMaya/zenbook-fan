@@ -52,6 +52,17 @@ class ECError(Exception):
     pass
 
 
+class ConfigError(Exception):
+    pass
+
+
+PRESETS = {
+    "balanced": DEFAULTS["curve"],
+    "quiet": "55:0 62:15 70:35 78:55 85:75 92:100",
+    "cool": "40:0 45:20 55:40 65:60 75:85 85:100",
+}
+
+
 def die(msg, code=1):
     print(f"zenbook-fan: {msg}", file=sys.stderr)
     sys.exit(code)
@@ -229,6 +240,32 @@ def kernel_rpm():
 
 # ---------------------------------------------------------------- config
 
+def parse_curve(text):
+    """'temp:percent temp:percent ...' (commas work too) -> sorted points."""
+    pts = []
+    for p in text.replace(",", " ").split():
+        try:
+            t, f = (float(x) for x in p.split(":"))
+        except ValueError:
+            raise ConfigError(f"'{p}' isn't a point: write each one as temp:percent, like 60:30")
+        if not 0 <= f <= 100:
+            raise ConfigError(f"'{p}': the fan speed must be 0-100 %")
+        if not 0 <= t <= 110:
+            raise ConfigError(f"'{p}': the temperature must be 0-110 °C")
+        pts.append((t, f))
+    pts.sort()
+    if len(pts) < 2:
+        raise ConfigError("a curve needs at least 2 points")
+    for (t0, _), (t1, _) in zip(pts, pts[1:]):
+        if t0 == t1:
+            raise ConfigError(f"{t0:g} °C is in the curve twice")
+    return pts
+
+
+def format_curve(pts):
+    return " ".join(f"{t:g}:{f:g}" for t, f in pts)
+
+
 def load_config(path=CONFIG):
     cfg = dict(DEFAULTS)
     if os.path.exists(path):
@@ -237,24 +274,20 @@ def load_config(path=CONFIG):
             if not line:
                 continue
             if "=" not in line:
-                die(f"{path}:{n}: expected key = value")
+                raise ConfigError(f"{path}:{n}: expected key = value")
             k, v = (s.strip() for s in line.split("=", 1))
             if k not in DEFAULTS:
-                die(f"{path}:{n}: unknown setting '{k}'")
+                raise ConfigError(f"{path}:{n}: unknown setting '{k}'")
             cfg[k] = v
     try:
-        pts = []
-        for p in cfg["curve"].split():
-            t, f = p.split(":")
-            pts.append((float(t), max(0.0, min(100.0, float(f)))))
-        pts.sort()
-        if not pts:
-            raise ValueError
-        cfg["curve"] = pts
-        for k in ("min_change", "down_temp_drop", "down_delay", "panic_temp", "interval"):
+        cfg["curve"] = parse_curve(cfg["curve"])
+    except ConfigError as e:
+        raise ConfigError(f"{path}: curve: {e}")
+    for k in ("min_change", "down_temp_drop", "down_delay", "panic_temp", "interval"):
+        try:
             cfg[k] = float(cfg[k])
-    except ValueError:
-        die(f"{path}: bad value (curve is 'temp:percent temp:percent ...', the rest are numbers)")
+        except ValueError:
+            raise ConfigError(f"{path}: {k} must be a number")
     cfg["interval"] = max(0.5, cfg["interval"])
     return cfg
 
@@ -282,12 +315,18 @@ def run():
     ec.fan_count()
 
     stopping = False
+    reload = False
 
     def stop(*_):
         nonlocal stopping
         stopping = True
+
+    def hup(*_):
+        nonlocal reload
+        reload = True
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGHUP, hup)
 
     print(f"zenbook-fan {VERSION}: {ec.fan_count()} fan(s), sensor {sensor}", flush=True)
     applied = None          # % last written
@@ -297,6 +336,15 @@ def run():
     tick = 0
     try:
         while not stopping:
+            if reload:
+                reload = False
+                try:
+                    cfg = load_config()
+                    sensor = find_temp_sensor(cfg["sensor"]) or sensor
+                    applied = None  # apply the new curve right away
+                    print(f"settings reloaded, curve {format_curve(cfg['curve'])}", flush=True)
+                except ConfigError as e:
+                    print(f"settings NOT reloaded, keeping the old ones: {e}", flush=True)
             try:
                 t = read_temp(sensor)
                 temp_fails = 0
@@ -338,7 +386,7 @@ def run():
                 if tick % 5 == 0 or new is not None:
                     with open(STATE, "w") as f:
                         f.write(f"{t:.0f} {applied} {target}\n")
-                elif tick % 10 == 0:
+                if new is None and tick % 10 == 0:
                     # the EC can take the fan back (e.g. after suspend): put it back
                     fans, mode = ec.fans()
                     want = pct_to_duty(applied)
@@ -476,16 +524,126 @@ def cmd_check(spin=True):
     die(f"the fan didn't spin up (max {seen} rpm). Not supported, nothing was left changed.", 3)
 
 
+def show_curve(cfg):
+    pts = cfg["curve"]
+    print(f"fan curve ({CONFIG})\n")
+    print("     °C   fan")
+    for t, f in pts:
+        print(f"  {t:>5g}  {f:>3g} %  " + "█" * round(f / 4))
+    cur = format_curve(pts)
+    names = [n + (" (default)" if n == "balanced" else "") + (" <- now" if format_curve(parse_curve(c)) == cur else "")
+             for n, c in PRESETS.items()]
+    sensor = find_temp_sensor(cfg["sensor"])
+    if sensor:
+        t = read_temp(sensor)
+        print(f"\nnow {t:.0f} °C -> {round(curve_at(pts, t))} %")
+    print(f"presets: {', '.join(names)}")
+
+
+def save_curve(pts):
+    line = f"curve = {format_curve(pts)}\n"
+    lines = open(CONFIG).readlines() if os.path.exists(CONFIG) else []
+    for i, l in enumerate(lines):
+        if l.split("#", 1)[0].strip().startswith("curve") and "=" in l.split("#", 1)[0]:
+            lines[i] = line
+            break
+    else:
+        lines.append(line)
+    write_config("".join(lines))
+
+
+def write_config(text):
+    tmp = CONFIG + ".new"
+    with open(tmp, "w") as f:
+        f.write(text)
+    try:
+        load_config(tmp)
+    except ConfigError as e:
+        os.unlink(tmp)
+        raise ConfigError(str(e).replace(tmp, CONFIG))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONFIG)
+
+
+def apply_settings():
+    if service_active():
+        os.system("systemctl reload zenbook-fan.service")
+        print("applied: the service is using the new curve now")
+    else:
+        print("saved. Start the service to use it: sudo systemctl start zenbook-fan")
+
+
+def cmd_curve(rest):
+    if not rest:
+        show_curve(load_config())
+        return 0
+    sub, args = rest[0], rest[1:]
+    if sub not in ("set", "preset", "reset", "edit"):
+        die("curve takes: set POINTS, preset NAME, reset, edit (or nothing, to show it)")
+    if os.geteuid() != 0:
+        die(f"changing the curve needs root: sudo zenbook-fan curve {' '.join(rest)}")
+    if sub == "set":
+        if not args:
+            die('give the points as temp:percent, like: sudo zenbook-fan curve set 50:0 60:25 70:50 80:80 90:100')
+        save_curve(parse_curve(" ".join(args)))
+    elif sub == "reset" or sub == "preset":
+        name = "balanced" if sub == "reset" else (args[0] if args else "")
+        if name not in PRESETS:
+            die(f"presets: {', '.join(PRESETS)}")
+        save_curve(parse_curve(PRESETS[name]))
+    elif sub == "edit":
+        edit_config()
+    show_curve(load_config())
+    print()
+    apply_settings()
+    return 0
+
+
+def edit_config():
+    import shutil
+    import subprocess
+    import tempfile
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not editor:
+        editor = next((e for e in ("nano", "vim", "vi") if shutil.which(e)), None)
+    if not editor:
+        die("no editor found: set EDITOR, like: sudo EDITOR=nano zenbook-fan curve edit")
+    text = open(CONFIG).read() if os.path.exists(CONFIG) else f"curve = {DEFAULTS['curve']}\n"
+    fd, path = tempfile.mkstemp(prefix="zenbook-fan-", suffix=".conf")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        while True:
+            subprocess.call(editor.split() + [path])
+            text = open(path).read()
+            try:
+                write_config(text)
+                return
+            except ConfigError as e:
+                print(f"\n{e}")
+                if input("edit again? [Y/n] ").strip().lower() in ("n", "no"):
+                    die("nothing changed")
+    finally:
+        os.unlink(path)
+
+
 USAGE = """usage: zenbook-fan <command>
 
   status        temperature, fan speed and who controls the fan
   check         check this laptop is supported, with a short spin test
+  curve         show the fan curve
+  curve set 50:0 60:25 70:50 80:80 90:100
+                set your own curve, as temp:percent points
+  curve preset quiet|balanced|cool
+  curve reset   back to the default (balanced)
+  curve edit    open all settings in an editor
   set PERCENT   fixed fan speed (stop the service first)
   auto          give the fan back to the EC's own control
   run           the curve daemon (the systemd service runs this)
   version
 
-settings: /etc/zenbook-fan.conf, then: sudo systemctl restart zenbook-fan"""
+curve changes apply right away. After editing /etc/zenbook-fan.conf by hand:
+sudo systemctl reload zenbook-fan"""
 
 
 def main(argv):
@@ -496,8 +654,13 @@ def main(argv):
     if cmd == "version":
         print(VERSION)
         return 0
-    if cmd == "status":
-        return cmd_status()
+    try:
+        if cmd == "status":
+            return cmd_status()
+        if cmd == "curve":
+            return cmd_curve(rest)
+    except ConfigError as e:
+        die(str(e))
     if os.geteuid() != 0:
         die(f"'{cmd}' needs root: sudo zenbook-fan {cmd}")
     try:
@@ -509,7 +672,7 @@ def main(argv):
             return cmd_set(rest[0])
         if cmd == "auto":
             return cmd_auto()
-    except ECError as e:
+    except (ECError, ConfigError) as e:
         die(str(e))
     print(USAGE, file=sys.stderr)
     return 1
