@@ -1,6 +1,8 @@
 """Tests for zenbook-fan that need no hardware.  Run:  python3 -m unittest discover tests"""
 
+import contextlib
 import importlib.util
+import io
 import os
 import random
 import tempfile
@@ -137,7 +139,7 @@ class TestConfig(unittest.TestCase):
                 zf.load_config(self.path)
 
     def test_number_ranges(self):
-        for line in ["interval = 0.01", "interval = 1000", "interval = inf", "panic_temp = nan",
+        for line in ["interval = inf", "interval = nan", "panic_temp = nan",
                      "panic_temp = 200", "panic_temp = 20", "min_change = -5", "min_change = nan",
                      "min_change = 101", "down_delay = -1", "down_delay = 1e9", "down_temp_drop = -inf"]:
             self.write(line + "\n")
@@ -149,10 +151,16 @@ class TestConfig(unittest.TestCase):
             with self.subTest(line=line):
                 zf.load_config(self.path)
 
+    def test_old_intervals_are_clamped(self):
+        # older versions accepted these, so an upgrade must not refuse them
+        for line, want in [("interval = 0.2", 0.5), ("interval = 0.01", 0.5), ("interval = 1000", 10)]:
+            self.write(line + "\n")
+            with self.subTest(line=line):
+                self.assertEqual(zf.load_config(self.path)["interval"], want)
+
     def test_sensor_setting(self):
-        self.write("sensor = hwmon6/temp1_input\n")
-        with self.assertRaises(zf.ConfigError):
-            zf.load_config(self.path)
+        self.write("sensor = sys/class/hwmon/hwmon6/temp1_input\n")   # older versions read it from /
+        self.assertEqual(zf.load_config(self.path)["sensor"], "/sys/class/hwmon/hwmon6/temp1_input")
         with self.assertRaises(zf.ConfigError):        # absolute, but nothing to read
             zf.write_config("sensor = /nonexistent/temp1_input\n")
         temp = os.path.join(self.dir.name, "temp1_input")
@@ -484,23 +492,60 @@ class TestGuards(unittest.TestCase):
         finally:
             zf.model = old
 
-    def test_auto_leaves_another_instance_alone(self):
+    def test_auto_releases_even_when_locked(self):
         d = tempfile.TemporaryDirectory()
         old = (zf.LOCK, zf.service_active, zf.EC)
         zf.LOCK = os.path.join(d.name, "lock")
         zf.service_active = lambda: False
         touched = []
-        zf.EC = lambda: touched.append(1)
+        class FakeEC:
+            def release(self):
+                touched.append(1)
+                return True
+        zf.EC = FakeEC
         try:
             held = zf.lock()          # another zenbook-fan holds it
             self.assertIsNotNone(held)
-            with self.assertRaises(SystemExit):
-                zf.cmd_auto()
-            self.assertEqual(touched, [])
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(zf.cmd_auto(), 0)
+            self.assertIn("anyway", err.getvalue())
+            self.assertEqual(touched, [1])
         finally:
             zf.LOCK, zf.service_active, zf.EC = old
             held.close()
             d.cleanup()
+
+    def test_check_release_is_not_cut_short_by_signals(self):
+        import signal
+        seen = []
+        class FakeEC:
+            def version(self): return 1
+            def fan_count(self): return 1
+            def read(self, reg): return 0
+            def release(self):
+                seen.append([signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)])
+                return True
+        names = ("model", "need_exclusive", "EC", "set_and_verify", "settled_rpm", "tach")
+        old = {n: getattr(zf, n) for n in names}
+        old_sleep, old_handlers = zf.time.sleep, {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+        zf.model = lambda: ("ASUSTeK COMPUTER INC.", "UX533FN")
+        zf.need_exclusive = lambda: None
+        zf.EC = FakeEC
+        zf.set_and_verify = lambda ec, pct: None
+        zf.settled_rpm = lambda ec: 2000
+        zf.tach = lambda ec: 4000
+        zf.time.sleep = lambda _: None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(zf.cmd_check(), 0)
+            self.assertEqual(seen, [[signal.SIG_IGN] * 3])
+            self.assertNotEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)   # restored after
+        finally:
+            for n, v in old.items():
+                setattr(zf, n, v)
+            zf.time.sleep = old_sleep
+            for s, h in old_handlers.items():
+                signal.signal(s, h)
 
     def test_set_rejects_bad_percent(self):
         for bad in ["-1", "101", "abc", "50.5"]:

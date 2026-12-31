@@ -335,11 +335,14 @@ def load_config(path=CONFIG):
             v = float(cfg[k])
         except ValueError:
             raise ConfigError(f"{path}: {k} must be a number")
+        if k == "interval" and math.isfinite(v):
+            v = min(max(v, lo), hi)   # older versions raised it to 0.5 instead of refusing
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ConfigError(f"{path}: {k} must be between {lo:g} and {hi:g}")
         cfg[k] = v
     if cfg["sensor"] != "auto" and not os.path.isabs(cfg["sensor"]):
-        raise ConfigError(f"{path}: sensor must be 'auto' or the full path of a *_input file")
+        # older versions took a relative path, which the service read from /
+        cfg["sensor"] = os.path.join("/", cfg["sensor"])
     return cfg
 
 
@@ -579,7 +582,9 @@ def cmd_auto():
             "Stop it first: sudo systemctl stop zenbook-fan")
     _l = lock()
     if not _l:
-        die("another zenbook-fan is controlling the fan right now, leaving it alone.")
+        # releasing is always safe, and this is the way out when the other one is stuck
+        print("zenbook-fan: another zenbook-fan holds the lock; handing the fan back anyway. "
+              "If that one is still running it may take the fan again.", file=sys.stderr)
     ok = EC().release()
     print("fan handed back to the EC" if ok else "WARNING: the EC still reports manual mode")
     return 0 if ok else 1
@@ -630,7 +635,14 @@ def cmd_check(spin=True):
                 if high >= max(low + 800, 1000):
                     break
     finally:
-        released = ec.release()
+        # a signal now would cut the release short and leave the fan at 80 %
+        saved = {s: signal.signal(s, signal.SIG_IGN)
+                 for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+        try:
+            released = ec.release()
+        finally:
+            for s, h in saved.items():
+                signal.signal(s, h)
     if not released:
         die("WARNING: the EC didn't take the fan back, so it may be stuck at a fixed speed. "
             "Run 'sudo zenbook-fan auto' or reboot.", 5)

@@ -101,6 +101,9 @@ for f in zenbook-fan zenbook-fan.service zenbook-fan.conf; do
     fi
 done
 python3 "$TMP/zenbook-fan" version </dev/null >/dev/null || fail "the downloaded zenbook-fan doesn't run."
+if [ -f "$CONF" ] && ! python3 "$TMP/zenbook-fan" curve </dev/null >/dev/null; then
+    fail "the new zenbook-fan can't read your $CONF (see above). Fix it, or move it away for the default, and run this again."
+fi
 
 # ------------------------------------------------------------ check before changing anything
 # asus-fan-control-ec's daemon drives the same fan: stop it for the check, and only
@@ -129,19 +132,29 @@ if ! python3 "$TMP/zenbook-fan" check </dev/null; then
 fi
 
 # ------------------------------------------------------------ install
-install -Dm755 "$TMP/zenbook-fan" "$BIN"
-install -Dm644 "$TMP/zenbook-fan.service" "$UNIT"
+# from here a failure must not leave both services stopped, so no step may end the
+# script under set -e before the check below
+installed=1
+install -Dm755 "$TMP/zenbook-fan" "$BIN" || installed=0
+install -Dm644 "$TMP/zenbook-fan.service" "$UNIT" || installed=0
 if [ -f "$CONF" ]; then
     say "kept your $CONF"
 else
-    install -Dm644 "$TMP/zenbook-fan.conf" "$CONF"
+    install -Dm644 "$TMP/zenbook-fan.conf" "$CONF" || installed=0
 fi
-systemctl daemon-reload
-systemctl enable --now zenbook-fan.service </dev/null
-sleep 2
+if [ "$installed" -eq 1 ]; then
+    systemctl daemon-reload </dev/null || true
+    # Type=notify: this fails if the daemon dies before it is ready; checked below
+    systemctl enable --now zenbook-fan.service </dev/null || true
+    sleep 2
+fi
+if [ "$installed" -eq 0 ]; then
+    put_back
+    fail "couldn't install the files. Whatever ran before is running again."
+fi
 if ! systemctl is-active --quiet zenbook-fan.service; then
     if [ "$OTHER_ACTIVE" -eq 1 ] || [ "$OTHER_ENABLED" -eq 1 ]; then
-        systemctl disable --now zenbook-fan.service </dev/null || true
+        systemctl disable --now zenbook-fan.service </dev/null 2>/dev/null || true
         systemctl start "$OTHER" </dev/null || true
         fail "zenbook-fan didn't start, so $OTHER is running again. Why: journalctl -u zenbook-fan"
     fi
