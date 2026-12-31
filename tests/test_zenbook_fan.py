@@ -144,23 +144,26 @@ class TestConfig(unittest.TestCase):
                      "min_change = 101", "down_delay = -1", "down_delay = 1e9", "down_temp_drop = -inf"]:
             self.write(line + "\n")
             with self.subTest(line=line), self.assertRaises(zf.ConfigError):
-                zf.load_config(self.path)
+                zf.load_config(self.path, strict=True)
         for line in ["interval = 0.5", "interval = 10", "panic_temp = 110", "min_change = 0",
                      "down_delay = 0", "down_temp_drop = 0"]:
             self.write(line + "\n")
             with self.subTest(line=line):
                 zf.load_config(self.path)
 
-    def test_old_intervals_are_clamped(self):
+    def test_old_values_are_clamped(self):
         # older versions accepted these, so an upgrade must not refuse them
-        for line, want in [("interval = 0.2", 0.5), ("interval = 0.01", 0.5), ("interval = 1000", 10)]:
+        for line, want in [("interval = 0.2", 0.5), ("interval = 0.01", 0.5), ("interval = 1000", 10),
+                           ("down_delay = 900", 600), ("min_change = -5", 0), ("panic_temp = 200", 110)]:
             self.write(line + "\n")
             with self.subTest(line=line):
-                self.assertEqual(zf.load_config(self.path)["interval"], want)
+                self.assertEqual(zf.load_config(self.path)[line.split()[0]], want)
 
     def test_sensor_setting(self):
         self.write("sensor = sys/class/hwmon/hwmon6/temp1_input\n")   # older versions read it from /
         self.assertEqual(zf.load_config(self.path)["sensor"], "/sys/class/hwmon/hwmon6/temp1_input")
+        with self.assertRaises(zf.ConfigError):                  # but not in a new edit
+            zf.write_config("sensor = sys/class/hwmon/hwmon6/temp1_input\n")
         with self.assertRaises(zf.ConfigError):        # absolute, but nothing to read
             zf.write_config("sensor = /nonexistent/temp1_input\n")
         temp = os.path.join(self.dir.name, "temp1_input")
@@ -546,6 +549,22 @@ class TestGuards(unittest.TestCase):
             zf.time.sleep = old_sleep
             for s, h in old_handlers.items():
                 signal.signal(s, h)
+
+    def test_bad_editor_setting_gives_a_message(self):
+        old = {k: os.environ.get(k) for k in ("VISUAL", "EDITOR")}
+        try:
+            for visual in ["vim '", "   "]:
+                os.environ["VISUAL"] = visual
+                with self.subTest(visual=visual), contextlib.redirect_stderr(io.StringIO()) as err, \
+                        self.assertRaises(SystemExit):
+                    zf.edit_config()
+                self.assertIn("editor", err.getvalue())
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     def test_set_rejects_bad_percent(self):
         for bad in ["-1", "101", "abc", "50.5"]:

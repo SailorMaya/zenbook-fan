@@ -14,6 +14,7 @@ import fcntl
 import glob
 import math
 import os
+import select
 import shlex
 import signal
 import sys
@@ -313,7 +314,9 @@ def format_curve(pts):
     return " ".join(f"{t:g}:{f:g}" for t, f in pts)
 
 
-def load_config(path=CONFIG):
+def load_config(path=CONFIG, strict=False):
+    """strict refuses numbers out of range and relative sensor paths. Without it
+    they are fixed up the way older versions did, so an upgrade keeps working."""
     cfg = dict(DEFAULTS)
     if os.path.exists(path):
         for n, line in enumerate(readfile(path).splitlines(), 1):
@@ -335,14 +338,15 @@ def load_config(path=CONFIG):
             v = float(cfg[k])
         except ValueError:
             raise ConfigError(f"{path}: {k} must be a number")
-        if k == "interval" and math.isfinite(v):
-            v = min(max(v, lo), hi)   # older versions raised it to 0.5 instead of refusing
+        if not strict and math.isfinite(v):
+            v = min(max(v, lo), hi)
         if not (math.isfinite(v) and lo <= v <= hi):
             raise ConfigError(f"{path}: {k} must be between {lo:g} and {hi:g}")
         cfg[k] = v
     if cfg["sensor"] != "auto" and not os.path.isabs(cfg["sensor"]):
-        # older versions took a relative path, which the service read from /
-        cfg["sensor"] = os.path.join("/", cfg["sensor"])
+        if strict:
+            raise ConfigError(f"{path}: sensor must be 'auto' or the full path of a *_input file")
+        cfg["sensor"] = os.path.join("/", cfg["sensor"])   # the old service read it from /
     return cfg
 
 
@@ -424,14 +428,22 @@ def run():
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGHUP, hup)
 
+    # a signal writes a byte here, so nap() can block in select() and still wake at once
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w)
+
     def nap(seconds):
         """Sleep, but wake up at once for a stop or a reload."""
-        end = time.monotonic() + seconds
-        while not (stopping or reload):
-            left = end - time.monotonic()
-            if left <= 0:
-                return
-            time.sleep(min(0.25, left))
+        if stopping or reload:
+            return
+        select.select([wake_r], [], [], seconds)
+        try:
+            while os.read(wake_r, 64):
+                pass
+        except BlockingIOError:
+            pass
 
     cfg = load_config()
     sensor = find_temp_sensor(cfg["sensor"])
@@ -483,7 +495,7 @@ def run():
                     fans, mode = ec.fans()
                     rpm = max(r for _d, r in fans)
                     want = pct_to_duty(ctl.applied)
-                    if mode != 1 or any(abs(d - want) > 3 for d, _ in fans):
+                    if ec_problem(fans, mode, want):
                         print("EC took the fan back, setting it again", flush=True)
                         ec.set_duty(want)
             except ECError as e:
@@ -661,6 +673,11 @@ def set_and_verify(ec, pct):
     want = pct_to_duty(pct)
     ec.set_duty(want)
     fans, mode = ec.fans()
+    return ec_problem(fans, mode, want)
+
+
+def ec_problem(fans, mode, want):
+    """Does the EC hold the fan in manual mode at our duty? Returns a problem, or None."""
     if mode != 1:
         return f"the EC didn't switch to manual mode (it reads {mode})"
     if any(abs(d - want) > 3 for d, _ in fans):
@@ -733,7 +750,7 @@ def write_config(text):
         with os.fdopen(fd, "w") as f:
             f.write(text)
         try:
-            cfg = load_config(tmp)
+            cfg = load_config(tmp, strict=True)
         except ConfigError as e:
             raise ConfigError(str(e).replace(tmp, CONFIG))
         if cfg["sensor"] != "auto" and try_temp(cfg["sensor"]) is None:
@@ -788,7 +805,12 @@ def edit_config():
         editor = next((e for e in ("nano", "vim", "vi") if shutil.which(e)), None)
     if not editor:
         die("no editor found: set EDITOR, like: sudo EDITOR=nano zenbook-fan curve edit")
-    editor = shlex.split(editor)
+    try:
+        editor = shlex.split(editor)
+    except ValueError as e:
+        die(f"can't read the editor command '{editor}': {e}")
+    if not editor:
+        die("the editor setting (VISUAL or EDITOR) is empty")
     text = readfile(CONFIG) if os.path.exists(CONFIG) else f"curve = {DEFAULTS['curve']}\n"
     fd, path = tempfile.mkstemp(prefix="zenbook-fan-", suffix=".conf")
     try:
